@@ -77,10 +77,11 @@ app.put('/api/upload',wrap(async(req,res)=>{const r=remote(res),p=remotePath(req
 app.post('/api/mkdir',wrap(async(req,res)=>{await sftpCall<void>(cb=>remote(res).sftp.mkdir(remotePath(req.body?.path),cb));res.json({ok:true});}));
 app.post('/api/rename',wrap(async(req,res)=>{const r=remote(res);await sftpCall<void>(cb=>r.sftp.rename(remotePath(req.body?.from),remotePath(req.body?.to),cb));res.json({ok:true});}));
 app.post('/api/delete',wrap(async(req,res)=>{const r=remote(res),p=remotePath(req.body?.path);const info=await sftpCall<any>(cb=>r.sftp.lstat(p,cb));if(info.isDirectory())await sftpCall<void>(cb=>r.sftp.rmdir(p,cb));else await sftpCall<void>(cb=>r.sftp.unlink(p,cb));res.json({ok:true});}));
-app.get('/api/archive',wrap(async(req,res)=>{
- const r=remote(res),p=path.posix.normalize(remotePath(req.query.path));if(p==='/')throw new Error('Select a folder rather than the entire filesystem root');
+app.post('/api/archive-selection',express.urlencoded({extended:false,limit:'256kb'}),(req,res,next)=>{try{req.body.paths=JSON.parse(req.body.paths);req.url='/api/archive';next();}catch(e){next(e);}});
+app.all('/api/archive',wrap(async(req,res)=>{
+ const r=remote(res),roots=req.method==='POST'?selectedPaths(req.body?.paths):selectedPaths([req.query.path]);
  type Item={full:string;name:string;attrs:any;target?:string};
- const base=path.posix.basename(p),items:Item[]=[],pending=[{full:p,name:base}];let canceled=false;
+ const base=roots.length===1?path.posix.basename(roots[0]):'matrix-selection',items:Item[]=[],pending=roots.map(full=>({full,name:path.posix.basename(full)}));let canceled=false;
  const stop=()=>{canceled=true;};res.once('close',stop);
  // Preflight every entry before emitting ZIP headers. Never silently omit a file.
  while(pending.length){if(canceled)return;const item=pending.pop()!;const attrs=await sftpCall<any>(cb=>r.sftp.lstat(item.full,cb));
@@ -101,6 +102,38 @@ app.get('/api/archive',wrap(async(req,res)=>{
  else zip.append(source,{name:item.name+(a.isDirectory()?'/':''),date:new Date(a.mtime*1000),mode:a.mode});});active=undefined;};
  try{for(const item of items)await append(item);await zip.finalize();}catch(e){abort();if(!res.headersSent)throw e;res.destroy(e instanceof Error?e:undefined);}
 }));
+
+function selectedPaths(value:unknown):string[]{
+ if(!Array.isArray(value)||!value.length)throw new Error('Select at least one item');
+ const paths=[...new Set(value.map(v=>path.posix.normalize(remotePath(v))))];
+ if(paths.includes('/'))throw new Error('Filesystem root is not a selectable item');
+ if(new Set(paths.map(p=>path.posix.dirname(p))).size!==1)throw new Error('Select items from one directory');
+ return paths;
+}
+async function exists(sf:SFTPWrapper,p:string){try{await sftpCall<any>(cb=>sf.lstat(p,cb));return true;}catch(e:any){if(e?.code===2)return false;throw e;}}
+async function removeTree(sf:SFTPWrapper,p:string):Promise<void>{
+ const a=await sftpCall<any>(cb=>sf.lstat(p,cb));
+ if(a.isDirectory()){const children=await sftpCall<any[]>(cb=>sf.readdir(p,cb));for(const c of children){if(c.filename==='.'||c.filename==='..')continue;await removeTree(sf,path.posix.join(p,c.filename));}await sftpCall<void>(cb=>sf.rmdir(p,cb));}
+ else await sftpCall<void>(cb=>sf.unlink(p,cb));
+}
+async function copyTree(sf:SFTPWrapper,src:string,dst:string):Promise<void>{
+ const a=await sftpCall<any>(cb=>sf.lstat(src,cb));
+ if(a.isSymbolicLink()){const target=await sftpCall<string>(cb=>sf.readlink(src,cb));await sftpCall<void>(cb=>sf.symlink(target,dst,cb));return;}
+ if(a.isDirectory()){await sftpCall<void>(cb=>sf.mkdir(dst,{mode:0o700},cb));const children=await sftpCall<any[]>(cb=>sf.readdir(src,cb));for(const c of children){if(c.filename==='.'||c.filename==='..')continue;await copyTree(sf,path.posix.join(src,c.filename),path.posix.join(dst,c.filename));}}
+ else if(a.isFile())await pipeline(sf.createReadStream(src),sf.createWriteStream(dst,{flags:'wx',mode:0o600}));
+ else throw new Error('Unsupported special file: '+src);
+ await sftpCall<void>(cb=>sf.chmod(dst,a.mode&0o777,cb));await sftpCall<void>(cb=>sf.utimes(dst,a.atime,a.mtime,cb));
+}
+app.post('/api/bulk',wrap(async(req,res)=>{
+ const sf=remote(res).sftp,paths=selectedPaths(req.body?.paths),kind=req.body?.kind;
+ if(!['copy','move','delete'].includes(kind))throw new Error('Invalid operation');
+ if(kind==='delete'&&req.body?.confirmed!==true)throw new Error('Deletion requires confirmation');
+ let dest='';if(kind!=='delete'){dest=await sftpCall<string>(cb=>sf.realpath(remotePath(req.body?.destination),cb));const a=await sftpCall<any>(cb=>sf.stat(dest,cb));if(!a.isDirectory())throw new Error('Destination must be a directory');for(const src of paths){const target=path.posix.join(dest,path.posix.basename(src));const realParent=await sftpCall<string>(cb=>sf.realpath(path.posix.dirname(src),cb));const realSrc=path.posix.join(realParent,path.posix.basename(src));if(dest===realSrc||dest.startsWith(realSrc+'/')||await exists(sf,target))throw new Error('Destination conflict: '+target);}}
+ const results:{path:string;ok:boolean;error?:string}[]=[];
+ for(const src of paths){try{if(kind==='delete')await removeTree(sf,src);else{const target=path.posix.join(dest,path.posix.basename(src));if(kind==='move')await sftpCall<void>(cb=>sf.rename(src,target,cb));else{const temp=path.posix.join(dest,'.matrix-copy-'+randomBytes(16).toString('hex'));try{await copyTree(sf,src,temp);if(await exists(sf,target))throw new Error('Destination exists');await sftpCall<void>(cb=>sf.rename(temp,target,cb));}catch(e){try{if(await exists(sf,temp))await removeTree(sf,temp);}catch{}throw e;}}}results.push({path:src,ok:true});}catch(e){results.push({path:src,ok:false,error:e instanceof Error?e.message:String(e)});}}
+ res.json({results});
+}));
+
 app.post('/api/chmod',wrap(async(req,res)=>{const r=remote(res),p=remotePath(req.body?.path),mode=str(req.body?.mode,4);if(!/^[0-7]{3,4}$/.test(mode))throw new Error('Use an octal permission such as 755');const a=await sftpCall<any>(cb=>r.sftp.lstat(p,cb));if(a.isSymbolicLink())throw new Error('Cannot chmod symbolic links');await sftpCall<void>(cb=>r.sftp.chmod(p,parseInt(mode,8),cb));res.json({ok:true});}));
 app.use('/api',(_req,res)=>res.status(404).json({error:'Unknown API endpoint'}));
 app.use(express.static(path.resolve('dist'),{index:'index.html'}));

@@ -46,3 +46,6 @@ npm run build
 npm start
 
 For development run npm start in one terminal and npm run dev in another, then use Vite's local URL. The Vite proxy is for development only; use the production origin for actual authentication testing.
+
+## Bulk operations
+Select via check button or context menu. Select all includes hidden and filtered entries. ZIP selected items, copy/move to another directory using Paste here, or permanently delete selected trees after confirmation. Existing destinations are rejected. Copy preserves ordinary files, directories, symlinks, basic permissions and timestamps; ownership and hard-link identity are not preserved. Move uses remote rename and may fail across filesystems. Operations report individual failures; recursive deletion is not atomic.
