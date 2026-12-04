@@ -78,16 +78,28 @@ app.post('/api/mkdir',wrap(async(req,res)=>{await sftpCall<void>(cb=>remote(res)
 app.post('/api/rename',wrap(async(req,res)=>{const r=remote(res);await sftpCall<void>(cb=>r.sftp.rename(remotePath(req.body?.from),remotePath(req.body?.to),cb));res.json({ok:true});}));
 app.post('/api/delete',wrap(async(req,res)=>{const r=remote(res),p=remotePath(req.body?.path);const info=await sftpCall<any>(cb=>r.sftp.lstat(p,cb));if(info.isDirectory())await sftpCall<void>(cb=>r.sftp.rmdir(p,cb));else await sftpCall<void>(cb=>r.sftp.unlink(p,cb));res.json({ok:true});}));
 app.get('/api/archive',wrap(async(req,res)=>{
- const r=remote(res),p=path.posix.normalize(remotePath(req.query.path));if(p==='/')throw new Error('Choose a directory other than filesystem root');
- const info=await sftpCall<any>(cb=>r.sftp.lstat(p,cb));if(!info.isDirectory())throw new Error('Choose a real directory');
- const base=path.posix.basename(p),zip=archiver('zip',{zlib:{level:5},forceZip64:true});let canceled=false,active:ReturnType<SFTPWrapper['createReadStream']>|undefined;
+ const r=remote(res),p=path.posix.normalize(remotePath(req.query.path));if(p==='/')throw new Error('Select a folder rather than the entire filesystem root');
+ type Item={full:string;name:string;attrs:any;target?:string};
+ const base=path.posix.basename(p),items:Item[]=[],pending=[{full:p,name:base}];let canceled=false;
+ const stop=()=>{canceled=true;};res.once('close',stop);
+ // Preflight every entry before emitting ZIP headers. Never silently omit a file.
+ while(pending.length){if(canceled)return;const item=pending.pop()!;const attrs=await sftpCall<any>(cb=>r.sftp.lstat(item.full,cb));
+ if(item.name.includes('\\')||item.name.includes('\0')||/^[a-z]:/i.test(item.name))throw new Error('Cannot preserve this filename safely in a portable ZIP: '+item.full);
+ if(attrs.isSymbolicLink()){const target=await sftpCall<string>(cb=>r.sftp.readlink(item.full,cb));items.push({...item,attrs,target});}
+ else if(attrs.isDirectory()){items.push({...item,attrs});const children=await sftpCall<any[]>(cb=>r.sftp.readdir(item.full,cb));for(const child of children.reverse()){const n=child.filename;if(n==='.'||n==='..')continue;if(!n||n.includes('/')||n.includes('\\')||n.includes('\0'))throw new Error('Cannot preserve this filename safely in ZIP: '+item.full+'/'+n);pending.push({full:path.posix.join(item.full,n),name:item.name+'/'+n});}}
+ else if(attrs.isFile())items.push({...item,attrs});
+ else throw new Error('ZIP cannot faithfully archive a live socket, FIFO or device: '+item.full+'. No files were skipped or downloaded.');
+ }
+ if(canceled)return;
+ const zip=archiver('zip',{zlib:{level:5},forceZip64:true});let active:ReturnType<SFTPWrapper['createReadStream']>|undefined;
  const abort=()=>{canceled=true;active?.destroy();zip.abort();zip.destroy();};
- res.once('close',()=>{if(!res.writableFinished)abort();});zip.on('error',err=>{abort();res.destroy(err);});
+ res.once('close',()=>{if(!res.writableFinished)abort();});zip.on('error',err=>{abort();res.destroy(err);});zip.on('warning',err=>{abort();res.destroy(err);});
  res.attachment(base+'.zip');res.setHeader('Content-Type','application/zip');zip.pipe(res);
- const append=async(source:Buffer|ReturnType<SFTPWrapper['createReadStream']>,name:string,attrs:any)=>{if(canceled)throw new Error('Download canceled');await new Promise<void>((resolve,reject)=>{const clean=()=>{zip.off('entry',ok);zip.off('error',bad);res.off('close',closed);if(!Buffer.isBuffer(source))source.off('error',bad);};const ok=()=>{clean();resolve();};const bad=(e:Error)=>{clean();reject(e);};const closed=()=>bad(new Error('Download canceled'));zip.once('entry',ok);zip.once('error',bad);res.once('close',closed);if(!Buffer.isBuffer(source))source.once('error',bad);zip.append(source,{name,date:new Date((attrs.mtime||0)*1000),mode:attrs.mode});});};
- let count=0;
- const walk=async(dir:string,name:string,attrs:any,depth:number)=>{if(canceled||depth>128||++count>100000)throw new Error('Archive canceled or safety limit exceeded');await append(Buffer.alloc(0),name+'/',attrs);const children=await sftpCall<any[]>(cb=>r.sftp.readdir(dir,cb));for(const child of children){const n=child.filename;if(n==='.'||n==='..'||n.includes('/')||n.includes('\\')||n.includes('\0'))continue;const full=path.posix.join(dir,n),entry=name+'/'+n;const a=await sftpCall<any>(cb=>r.sftp.lstat(full,cb));if(a.isDirectory())await walk(full,entry,a,depth+1);else if(a.isFile()){if(canceled)throw new Error('Download canceled');active=r.sftp.createReadStream(full);await append(active,entry,a);active=undefined;}}};
- try{await walk(p,base,info,0);await zip.finalize();}catch(e){abort();if(!res.headersSent)throw e;res.destroy(e instanceof Error?e:undefined);}
+ const append=async(item:Item)=>{if(canceled)throw new Error('Download canceled');const a=item.attrs;const source=a.isFile()?(active=r.sftp.createReadStream(item.full)):Buffer.alloc(0);
+ await new Promise<void>((resolve,reject)=>{const clean=()=>{zip.off('entry',ok);zip.off('error',bad);zip.off('warning',bad);res.off('close',closed);if(!Buffer.isBuffer(source))source.off('error',bad);};const ok=()=>{clean();resolve();};const bad=(e:Error)=>{clean();reject(e);};const closed=()=>bad(new Error('Download canceled'));zip.once('entry',ok);zip.once('error',bad);zip.once('warning',bad);res.once('close',closed);if(!Buffer.isBuffer(source))source.once('error',bad);
+ if(item.target!==undefined){zip.append(Buffer.alloc(0),{name:item.name,type:'symlink',linkname:item.target,date:new Date(a.mtime*1000),mode:a.mode} as archiver.EntryData);}
+ else zip.append(source,{name:item.name+(a.isDirectory()?'/':''),date:new Date(a.mtime*1000),mode:a.mode});});active=undefined;};
+ try{for(const item of items)await append(item);await zip.finalize();}catch(e){abort();if(!res.headersSent)throw e;res.destroy(e instanceof Error?e:undefined);}
 }));
 app.post('/api/chmod',wrap(async(req,res)=>{const r=remote(res),p=remotePath(req.body?.path),mode=str(req.body?.mode,4);if(!/^[0-7]{3,4}$/.test(mode))throw new Error('Use an octal permission such as 755');const a=await sftpCall<any>(cb=>r.sftp.lstat(p,cb));if(a.isSymbolicLink())throw new Error('Cannot chmod symbolic links');await sftpCall<void>(cb=>r.sftp.chmod(p,parseInt(mode,8),cb));res.json({ok:true});}));
 app.use('/api',(_req,res)=>res.status(404).json({error:'Unknown API endpoint'}));

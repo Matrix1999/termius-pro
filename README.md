@@ -20,7 +20,7 @@ Open http://127.0.0.1:3001 on the device. Unlock, choose Servers > Add, enter th
 - Live SSH shell, PTY, resize, ANSI output and mobile Ctrl/Tab/arrow shortcuts.
 - SFTP graphical listing, navigation, search, browser downloads, multi-file uploads with progress/cancel, rename, mkdir and delete (empty directories only).
 - Text editor for UTF-8 files up to 1 MiB; overwrites use OpenSSH atomic rename support.
-- Folder download as ZIP, streamed from SFTP through the local Node.js ZIP engine; no remote archive command required. Symlinks and special files are skipped; maximum 100,000 entries and 128 directory levels. Individual downloads need only SFTP.
+- Folder download as ZIP, streamed from SFTP through the local Node.js ZIP engine; no remote archive command required. Symbolic links are preserved as links, including dangling links. Hidden files and empty directories are included. Unsupported special files, incompatible filenames or inaccessible entries abort the archive rather than silently omitting anything. ZIP does not guarantee restoration of device nodes, sockets, FIFO contents, hard-link identity or Unix ownership. Individual downloads need only SFTP.
 - Local saved server profiles and verified host fingerprints; SSH passwords, passphrases and private keys are never persisted. Re-enter credentials on each connection.
 - Pure black, red and white UI with green animated online status and real connection state polling.
 - One active remote connection per authenticated workspace session. Switching servers closes the previous connection. Terminal stays mounted when switching tabs.
@@ -34,6 +34,10 @@ Initial implementation: test on your actual Homedroid runtime and SSH server bef
 ## Version 1.1
 
 Remote OS detection uses uname and /etc/os-release with an unknown fallback. Terminal full-screen mode, font size, output search, copy/paste, clear view, extra keys, file sorting, hidden-file toggle and permission editing.
+
+## Version 1.2
+
+OS-specific locally bundled logos on active and saved hosts and the terminal dock. Terminal opens in full-screen mode by default. ZIP preflight checks every entry before download; symlinks retain their targets and are not traversed.
 
 ## Local development
 
