@@ -13,14 +13,14 @@ const password=process.env.MATRIX_PASSWORD || randomBytes(24).toString('base64ur
 const secureCookie=process.env.MATRIX_SECURE_COOKIE==='1';
 const ttl=12*60*60*1000;
 type Remote={client:Client;sftp:SFTPWrapper;host:string;username:string;port:number;fingerprint:string;system?:{os:string;kernel:string;arch:string;hostname:string}};
-type Session={expires:number;remote?:Remote;pending?:Client;revision:number;sockets:Set<WebSocket>};
+type Session={archives?:Map<string,{paths:string[];expires:number}>;expires:number;remote?:Remote;pending?:Client;revision:number;sockets:Set<WebSocket>};
 const sessions=new Map<string,Session>();
 const attempts=new Map<string,{count:number;until:number}>();
 const digest=(x:string)=>createHash('sha256').update(x).digest();
 const matches=(a:string,b:string)=>timingSafeEqual(digest(a),digest(b));
 function cookieId(raw:string|undefined){return /(?:^|;\s*)matrix_session=([A-Za-z0-9_-]+)/.exec(raw||'')?.[1]||'';}
 function lookup(raw:string|undefined){const s=sessions.get(cookieId(raw));return s&&s.expires>Date.now()?s:undefined;}
-function disconnect(s:Session){s.revision++;for(const ws of s.sockets)ws.close(1000,'Disconnected');s.sockets.clear();s.pending?.end();s.pending=undefined;s.remote?.client.end();s.remote=undefined;}
+function disconnect(s:Session){s.revision++;s.archives?.clear();for(const ws of s.sockets)ws.close(1000,'Disconnected');s.sockets.clear();s.pending?.end();s.pending=undefined;s.remote?.client.end();s.remote=undefined;}
 function expire(id:string,s:Session){disconnect(s);sessions.delete(id);}
 function validOrigin(origin:string|undefined,requestHost:string|undefined){if(!origin||!requestHost)return false;try{const u=new URL(origin);return process.env.MATRIX_ORIGIN?u.origin===new URL(process.env.MATRIX_ORIGIN).origin:u.host===requestHost&&(u.protocol==='http:'||u.protocol==='https:');}catch{return false;}}
 function auth(req:Request,res:Response,next:NextFunction){const s=lookup(req.headers.cookie);if(!s){res.status(401).json({error:'Unlock workspace first'});return;}res.locals.session=s;next();}
@@ -75,11 +75,16 @@ app.get('/api/download',wrap(async(req,res)=>{const r=remote(res),p=remotePath(r
 app.get('/api/preview',wrap(async(req,res)=>{const r=remote(res),p=remotePath(req.query.path);const info=await sftpCall<any>(cb=>r.sftp.stat(p,cb));if(!info.isFile()||info.size>1024*1024){res.status(400).json({error:'Preview supports regular text files up to 1 MB'});return;}const chunks:Buffer[]=[];let size=0;for await(const chunk of r.sftp.createReadStream(p)){size+=chunk.length;if(size>1024*1024)throw Object.assign(new Error('File grew beyond preview limit'),{status:400});chunks.push(Buffer.from(chunk));}const data=Buffer.concat(chunks);if(data.includes(0)){res.status(400).json({error:'Binary file cannot be edited as text'});return;}res.json({text:new TextDecoder('utf-8',{fatal:true}).decode(data)});}));
 app.put('/api/upload',wrap(async(req,res)=>{const r=remote(res),p=remotePath(req.query.path);if(req.is('application/json')){res.status(415).json({error:'Use application/octet-stream for file uploads'});return;}const tmp=path.posix.join(path.posix.dirname(p),'.matrix-upload-'+randomBytes(12).toString('hex'));try{await pipeline(req,r.sftp.createWriteStream(tmp,{flags:'wx',mode:0o600}));if(req.query.overwrite==='1'){try{const old=await sftpCall<any>(cb=>r.sftp.lstat(p,cb));if(!old.isFile())throw new Error('Only regular files may be overwritten');await sftpCall<void>(cb=>r.sftp.chmod(tmp,old.mode&0o777,cb));}catch(e:any){if(e?.code!==2)throw e;}await sftpCall<void>(cb=>r.sftp.ext_openssh_rename(tmp,p,cb));}else{await sftpCall<void>(cb=>r.sftp.rename(tmp,p,cb));}res.json({ok:true});}catch(e){r.sftp.unlink(tmp,()=>{});throw e;}}));
 app.post('/api/mkdir',wrap(async(req,res)=>{await sftpCall<void>(cb=>remote(res).sftp.mkdir(remotePath(req.body?.path),cb));res.json({ok:true});}));
-app.post('/api/rename',wrap(async(req,res)=>{const r=remote(res);await sftpCall<void>(cb=>r.sftp.rename(remotePath(req.body?.from),remotePath(req.body?.to),cb));res.json({ok:true});}));
+app.post('/api/rename',wrap(async(req,res)=>{const r=remote(res);const from=remotePath(req.body?.from),to=remotePath(req.body?.to);if(await exists(r.sftp,to))throw new Error('Destination already exists: '+to);await sftpCall<void>(cb=>r.sftp.rename(from,to,cb));res.json({ok:true});}));
 app.post('/api/delete',wrap(async(req,res)=>{const r=remote(res),p=remotePath(req.body?.path);const info=await sftpCall<any>(cb=>r.sftp.lstat(p,cb));if(info.isDirectory())await sftpCall<void>(cb=>r.sftp.rmdir(p,cb));else await sftpCall<void>(cb=>r.sftp.unlink(p,cb));res.json({ok:true});}));
 app.post('/api/archive-selection',express.urlencoded({extended:false,limit:'256kb'}),(req,res,next)=>{try{req.body.paths=JSON.parse(req.body.paths);req.url='/api/archive';next();}catch(e){next(e);}});
+app.post('/api/archive-ticket',wrap(async(req,res)=>{
+ remote(res);const s=res.locals.session as Session,paths=selectedPaths(req.body?.paths),now=Date.now();s.archives??=new Map();for(const [id,t] of s.archives)if(t.expires<now)s.archives.delete(id);if(s.archives.size>=20)throw new Error('Too many pending downloads');const id=randomBytes(24).toString('base64url');s.archives.set(id,{paths,expires:now+120000});res.json({url:'/api/archive?ticket='+id,filename:paths.length===1?path.posix.basename(paths[0])+'.zip':'matrix-selection.zip'});
+}));
 app.all('/api/archive',wrap(async(req,res)=>{
- const r=remote(res),roots=req.method==='POST'?selectedPaths(req.body?.paths):selectedPaths([req.query.path]);
+ const r=remote(res),s=res.locals.session as Session;let roots:string[];
+ if(typeof req.query.ticket==='string'){const t=s.archives?.get(req.query.ticket);s.archives?.delete(req.query.ticket);if(!t||t.expires<Date.now())throw new Error('Download selection expired; select again');roots=t.paths;}
+ else roots=req.method==='POST'?selectedPaths(req.body?.paths):selectedPaths([req.query.path]);
  type Item={full:string;name:string;attrs:any;target?:string};
  const base=roots.length===1?path.posix.basename(roots[0]):'matrix-selection',items:Item[]=[],pending=roots.map(full=>({full,name:path.posix.basename(full)}));let canceled=false;
  const stop=()=>{canceled=true;};res.once('close',stop);
@@ -113,13 +118,13 @@ function selectedPaths(value:unknown):string[]{
 async function exists(sf:SFTPWrapper,p:string){try{await sftpCall<any>(cb=>sf.lstat(p,cb));return true;}catch(e:any){if(e?.code===2)return false;throw e;}}
 async function removeTree(sf:SFTPWrapper,p:string):Promise<void>{
  const a=await sftpCall<any>(cb=>sf.lstat(p,cb));
- if(a.isDirectory()){const children=await sftpCall<any[]>(cb=>sf.readdir(p,cb));for(const c of children){if(c.filename==='.'||c.filename==='..')continue;await removeTree(sf,path.posix.join(p,c.filename));}await sftpCall<void>(cb=>sf.rmdir(p,cb));}
+ if(a.isDirectory()){const children=await sftpCall<any[]>(cb=>sf.readdir(p,cb));for(const c of children){if(c.filename==='.'||c.filename==='..')continue;if(!c.filename||c.filename.includes('/')||c.filename.includes('\0'))throw new Error('Invalid remote filename');await removeTree(sf,path.posix.join(p,c.filename));}await sftpCall<void>(cb=>sf.rmdir(p,cb));}
  else await sftpCall<void>(cb=>sf.unlink(p,cb));
 }
 async function copyTree(sf:SFTPWrapper,src:string,dst:string):Promise<void>{
  const a=await sftpCall<any>(cb=>sf.lstat(src,cb));
  if(a.isSymbolicLink()){const target=await sftpCall<string>(cb=>sf.readlink(src,cb));await sftpCall<void>(cb=>sf.symlink(target,dst,cb));return;}
- if(a.isDirectory()){await sftpCall<void>(cb=>sf.mkdir(dst,{mode:0o700},cb));const children=await sftpCall<any[]>(cb=>sf.readdir(src,cb));for(const c of children){if(c.filename==='.'||c.filename==='..')continue;await copyTree(sf,path.posix.join(src,c.filename),path.posix.join(dst,c.filename));}}
+ if(a.isDirectory()){await sftpCall<void>(cb=>sf.mkdir(dst,{mode:0o700},cb));const children=await sftpCall<any[]>(cb=>sf.readdir(src,cb));for(const c of children){if(c.filename==='.'||c.filename==='..')continue;if(!c.filename||c.filename.includes('/')||c.filename.includes('\0'))throw new Error('Invalid remote filename');await copyTree(sf,path.posix.join(src,c.filename),path.posix.join(dst,c.filename));}}
  else if(a.isFile())await pipeline(sf.createReadStream(src),sf.createWriteStream(dst,{flags:'wx',mode:0o600}));
  else throw new Error('Unsupported special file: '+src);
  await sftpCall<void>(cb=>sf.chmod(dst,a.mode&0o777,cb));await sftpCall<void>(cb=>sf.utimes(dst,a.atime,a.mtime,cb));
@@ -130,7 +135,7 @@ app.post('/api/bulk',wrap(async(req,res)=>{
  if(kind==='delete'&&req.body?.confirmed!==true)throw new Error('Deletion requires confirmation');
  let dest='';if(kind!=='delete'){dest=await sftpCall<string>(cb=>sf.realpath(remotePath(req.body?.destination),cb));const a=await sftpCall<any>(cb=>sf.stat(dest,cb));if(!a.isDirectory())throw new Error('Destination must be a directory');for(const src of paths){const target=path.posix.join(dest,path.posix.basename(src));const realParent=await sftpCall<string>(cb=>sf.realpath(path.posix.dirname(src),cb));const realSrc=path.posix.join(realParent,path.posix.basename(src));if(dest===realSrc||dest.startsWith(realSrc+'/')||await exists(sf,target))throw new Error('Destination conflict: '+target);}}
  const results:{path:string;ok:boolean;error?:string}[]=[];
- for(const src of paths){try{if(kind==='delete')await removeTree(sf,src);else{const target=path.posix.join(dest,path.posix.basename(src));if(kind==='move')await sftpCall<void>(cb=>sf.rename(src,target,cb));else{const temp=path.posix.join(dest,'.matrix-copy-'+randomBytes(16).toString('hex'));try{await copyTree(sf,src,temp);if(await exists(sf,target))throw new Error('Destination exists');await sftpCall<void>(cb=>sf.rename(temp,target,cb));}catch(e){try{if(await exists(sf,temp))await removeTree(sf,temp);}catch{}throw e;}}}results.push({path:src,ok:true});}catch(e){results.push({path:src,ok:false,error:e instanceof Error?e.message:String(e)});}}
+ for(const src of paths){try{if(kind==='delete')await removeTree(sf,src);else{const target=path.posix.join(dest,path.posix.basename(src));if(kind==='move'){if(await exists(sf,target))throw new Error('Destination already exists: '+target);await sftpCall<void>(cb=>sf.rename(src,target,cb));}else{const temp=path.posix.join(dest,'.matrix-copy-'+randomBytes(16).toString('hex'));try{await copyTree(sf,src,temp);if(await exists(sf,target))throw new Error('Destination exists');await sftpCall<void>(cb=>sf.rename(temp,target,cb));}catch(e){try{if(await exists(sf,temp))await removeTree(sf,temp);}catch{throw new Error((e instanceof Error?e.message:String(e))+'; temporary copy cleanup failed: '+temp);}throw e;}}}results.push({path:src,ok:true});}catch(e){results.push({path:src,ok:false,error:e instanceof Error?e.message:String(e)});}}
  res.json({results});
 }));
 

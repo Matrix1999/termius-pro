@@ -49,3 +49,5 @@ For development run npm start in one terminal and npm run dev in another, then u
 
 ## Bulk operations
 Select via check button or context menu. Select all includes hidden and filtered entries. ZIP selected items, copy/move to another directory using Paste here, or permanently delete selected trees after confirmation. Existing destinations are rejected. Copy preserves ordinary files, directories, symlinks, basic permissions and timestamps; ownership and hard-link identity are not preserved. Move uses remote rename and may fail across filesystems. Operations report individual failures; recursive deletion is not atomic.
+
+Bulk selection downloads use short-lived, session-bound tickets; Select All includes hidden entries even when hidden by the current filter. Recursive delete requires explicit confirmation. Copy and move reject existing destination names, with per-item success/failure reporting. Moves require the remote SFTP server to support the requested rename (cross-filesystem moves may fail). Bulk operations are not transactional across selected items.
