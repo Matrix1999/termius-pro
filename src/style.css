@@ -1,0 +1,43 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+:root{font-family:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;background:#000;color:#fff;color-scheme:dark;font-synthesis:none}*{box-sizing:border-box}body{margin:0;min-width:280px}button,input,select,textarea{font:inherit}button{touch-action:manipulation}button:disabled{opacity:.45;cursor:not-allowed}button:focus-visible,input:focus-visible,textarea:focus-visible,select:focus-visible{outline:2px solid #ff0000;outline-offset:3px}button{transition:background .15s,color .15s,transform .15s}button:active:not(:disabled){transform:scale(.98)}::selection{background:#ff0000;color:white}::-webkit-scrollbar{width:5px;height:5px}::-webkit-scrollbar-thumb{background:red}
+@layer components{
+.workspace{@apply max-w-[1440px] mx-auto min-h-dvh px-4 sm:px-8;}
+.topbar{@apply flex items-center justify-between py-5 border-b border-white/20;}
+.brandmark{@apply bg-matrix rounded-xl h-11 w-11 grid place-items-center shrink-0;}
+.eyebrow{@apply text-matrix tracking-[.17em] text-[10px] font-bold;}
+.icon-button{@apply flex items-center justify-center w-11 h-11 shrink-0 rounded-lg hover:text-matrix;}
+.icon-button svg{@apply w-[21px] h-[21px];}
+.primary{@apply flex items-center justify-center gap-2 bg-matrix text-white font-bold rounded-lg px-5 py-3 min-h-12 hover:ring-1 hover:ring-white;}
+.secondary{@apply flex items-center justify-center gap-3 border border-white/30 rounded-lg px-4 py-3 min-h-12 hover:border-matrix;}
+.field{@apply w-full bg-black text-white border border-white/40 rounded-lg px-3 py-3 placeholder:text-white/60 outline-none focus:border-matrix min-h-12;}
+.layout{@apply lg:grid lg:grid-cols-[290px_minmax(0,1fr)] lg:gap-8;}
+.sidebar{@apply lg:border-r lg:border-white/20 lg:pr-6 lg:pt-6;}
+.server-panel{@apply flex gap-3 items-center border border-white/30 rounded-xl p-4 my-5 lg:mt-0;}
+.tabs{@apply flex border-b border-white/20 gap-1 lg:flex-col lg:border-b-0;}
+.tabs button{@apply flex-1 flex items-center justify-center gap-2 px-2 py-3 min-h-12 border-b-2 border-transparent text-sm font-semibold lg:justify-start lg:rounded-lg lg:px-4 lg:border-b-0;}
+.tabs button.active{@apply border-matrix text-matrix lg:bg-matrix lg:text-white;}
+.side-foot{@apply hidden lg:block text-matrix text-[9px] tracking-[.25em] mt-10;}
+.main{@apply min-w-0 py-6 lg:py-8;}
+.section-head{@apply flex justify-between items-center gap-2 mb-5;}
+.section-head h1{@apply text-2xl sm:text-3xl font-bold mt-1;}
+.pathbar{@apply flex items-center gap-1 border-b border-matrix;}
+.pathbar input{@apply bg-black flex-1 min-w-0 py-3 text-sm outline-none;}
+.file-row{@apply flex gap-1 items-center border-b border-white/10 min-h-[70px];}
+.file-name{@apply flex items-center gap-3 min-w-0 flex-1 py-3;}
+.file-name>svg{@apply shrink-0 w-6 h-6;}
+.saved-server{@apply flex items-center gap-1 border border-white/30 rounded-xl p-3 mb-3;}
+.empty{@apply flex flex-col items-center gap-4 py-14 border border-white/20 rounded-xl px-4;}
+.message{@apply flex justify-between items-center gap-3 border border-white/30 rounded-lg px-3 mb-4 text-sm break-words;}
+.message span{@apply min-w-0;}
+.modal{@apply fixed inset-0 z-50 bg-black/90 grid place-items-center p-3 overflow-auto;}
+.modal-panel{@apply w-full max-w-lg max-h-[90dvh] overflow-y-auto border border-white/40 bg-black p-5 rounded-xl;}
+.modal-panel h2{@apply break-all;}
+.shell-panel{@apply border border-white/30 rounded-xl overflow-hidden;}
+.terminal-host{@apply h-[48dvh] min-h-[240px] p-2;}
+.terminal-keys{@apply flex flex-wrap gap-1 border-t border-white/20 p-2;}
+.terminal-keys button{@apply border border-white/30 rounded px-2 py-2 min-h-10 text-xs flex-1;}
+.mobile-footer{@apply lg:hidden text-center text-matrix text-[9px] tracking-[.25em] py-5;}
+}
+@media(prefers-reduced-motion:reduce){*,*::before,*::after{animation-duration:.01ms!important;transition-duration:.01ms!important;}}

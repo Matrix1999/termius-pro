@@ -1,3 +1,40 @@
 # MATRIX SSH
 
-Mobile-first SSH and SFTP workspace for Homedroid.
+A real browser-based SSH/SFTP workspace for your own authorized servers, hosted by Homedroid. React, TypeScript, Tailwind, Vite, Node.js, Express, ssh2 and xterm.js. No Termius, Tailscale, fixed VPS address or built-in account credentials.
+
+## Homedroid deployment
+
+Create a Git deployment from https://github.com/Matrix1999/termius-pro.git, branch main.
+
+- Runtime: Node.js (20 or newer)
+- Port: 3001 (or set PORT to the chosen port)
+- Build: npm install --include=dev && npm run build
+- Start: npm start
+- Environment: MATRIX_PASSWORD = a unique long password, optional; if absent, a random process password is printed in deployment logs.
+- HOST defaults to 127.0.0.1. Use 0.0.0.0 only if Homedroid requires it and the network is trusted or access is protected.
+
+Open http://127.0.0.1:3001 on the device. Unlock, choose Servers > Add, enter the VPS host/IP, username and password or private key. Verify the SHA256 host key against the actual VPS console before connecting. For example, the VPS administrator can run ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub and compare the fingerprint for the negotiated key algorithm.
+
+## Features
+
+- Live SSH shell, PTY, resize, ANSI output and mobile Ctrl/Tab/arrow shortcuts.
+- SFTP graphical listing, navigation, search, browser downloads, multi-file uploads with progress/cancel, rename, mkdir and delete (empty directories only).
+- Text editor for UTF-8 files up to 1 MiB; overwrites use OpenSSH atomic rename support.
+- Folder download as tar.gz, streamed from the remote server; requires remote tar with gzip support. Individual downloads need only SFTP.
+- Local saved server profiles and verified host fingerprints; SSH passwords, passphrases and private keys are never persisted. Re-enter credentials on each connection.
+- Pure black, red and white UI with green animated online status and real connection state polling.
+- One active remote connection per authenticated workspace session. Switching servers closes the previous connection. Terminal stays mounted when switching tabs.
+
+## Security and limitations
+
+Run only on loopback by default. Do not publish this administration interface directly to the public internet. If using a private HTTPS reverse proxy, set MATRIX_ORIGIN to the exact browser origin and MATRIX_SECURE_COOKIE=1; configure the proxy to forward WebSockets and enforce its own access controls. Workspace auth uses a random session cookie, same-origin mutation checks, login rate limiting and a twelve-hour expiry. SSH host keys must be explicitly verified. Never commit passwords or private keys. Use a non-root remote account where possible. Server credentials are held in process memory as needed for the active connection. Browser profile metadata is not encrypted and contains no SSH secrets.
+
+Initial implementation: test on your actual Homedroid runtime and SSH server before relying on it. No automated reconnect with stored secrets, recursive remote deletion, split terminals or persistent background transfers. Folder archives are tar.gz, not ZIP. Browser download progress is managed by the browser; upload progress is displayed in the app. Downloaded files go to your browser's configured download location.
+
+## Local development
+
+npm install --include=dev
+npm run build
+npm start
+
+For development run npm start in one terminal and npm run dev in another, then use Vite's local URL. The Vite proxy is for development only; use the production origin for actual authentication testing.

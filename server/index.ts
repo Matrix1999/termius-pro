@@ -1,0 +1,75 @@
+import express, {Request, Response, NextFunction} from 'express';
+import {createServer} from 'node:http';
+import {randomBytes, createHash, timingSafeEqual} from 'node:crypto';
+import {pipeline} from 'node:stream/promises';
+import path from 'node:path';
+import {Client, SFTPWrapper, ClientChannel} from 'ssh2';
+import {WebSocketServer, WebSocket} from 'ws';
+
+const app=express(), server=createServer(app);
+const port=Number(process.env.PORT||3001), host=process.env.HOST||'127.0.0.1';
+const password=process.env.MATRIX_PASSWORD || randomBytes(24).toString('base64url');
+const secureCookie=process.env.MATRIX_SECURE_COOKIE==='1';
+const ttl=12*60*60*1000;
+type Remote={client:Client;sftp:SFTPWrapper;host:string;username:string;port:number;fingerprint:string};
+type Session={expires:number;remote?:Remote;pending?:Client;revision:number;sockets:Set<WebSocket>};
+const sessions=new Map<string,Session>();
+const attempts=new Map<string,{count:number;until:number}>();
+const digest=(x:string)=>createHash('sha256').update(x).digest();
+const matches=(a:string,b:string)=>timingSafeEqual(digest(a),digest(b));
+function cookieId(raw:string|undefined){return /(?:^|;\s*)matrix_session=([A-Za-z0-9_-]+)/.exec(raw||'')?.[1]||'';}
+function lookup(raw:string|undefined){const s=sessions.get(cookieId(raw));return s&&s.expires>Date.now()?s:undefined;}
+function disconnect(s:Session){s.revision++;for(const ws of s.sockets)ws.close(1000,'Disconnected');s.sockets.clear();s.pending?.end();s.pending=undefined;s.remote?.client.end();s.remote=undefined;}
+function expire(id:string,s:Session){disconnect(s);sessions.delete(id);}
+function validOrigin(origin:string|undefined,requestHost:string|undefined){if(!origin||!requestHost)return false;try{const u=new URL(origin);return process.env.MATRIX_ORIGIN?u.origin===new URL(process.env.MATRIX_ORIGIN).origin:u.host===requestHost&&(u.protocol==='http:'||u.protocol==='https:');}catch{return false;}}
+function auth(req:Request,res:Response,next:NextFunction){const s=lookup(req.headers.cookie);if(!s){res.status(401).json({error:'Unlock workspace first'});return;}res.locals.session=s;next();}
+function wrap(fn:(req:Request,res:Response)=>Promise<void>|void){return (req:Request,res:Response,next:NextFunction)=>{Promise.resolve().then(()=>fn(req,res)).catch(next);};}
+function remote(res:Response):Remote{const r=(res.locals.session as Session).remote;if(!r)throw Object.assign(new Error('No SSH connection'),{status:409});return r;}
+function remotePath(v:unknown){if(typeof v!=='string'||!v.startsWith('/')||v.includes('\0')||v.length>4096)throw Object.assign(new Error('Invalid absolute remote path'),{status:400});return v;}
+function str(v:unknown,max=512){return typeof v==='string'&&v.length<=max?v:'';}
+function sftpCall<T>(fn:(cb:(err:any,result:T)=>void)=>void){return new Promise<T>((resolve,reject)=>fn((err,result)=>err?reject(err):resolve(result)));}
+const shellQuote=(v:string)=>"'"+v.replace(/'/g,"'\\''")+"'";
+app.disable('x-powered-by');
+app.use((req,res,next)=>{res.setHeader('X-Content-Type-Options','nosniff');res.setHeader('Referrer-Policy','no-referrer');res.setHeader('X-Frame-Options','DENY');res.setHeader('Content-Security-Policy',"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");if(req.path.startsWith('/api/')){res.setHeader('Cache-Control','no-store');if(!['GET','HEAD','OPTIONS'].includes(req.method)&&!validOrigin(req.headers.origin,req.headers.host)){res.status(403).json({error:'Invalid request origin'});return;}}next();});
+app.use(express.json({limit:'256kb'}));
+app.get('/api/session',(req,res)=>res.json({authenticated:!!lookup(req.headers.cookie)}));
+app.post('/api/login',(req,res)=>{const ip=req.socket.remoteAddress||'local';let a=attempts.get(ip);if(!a||a.until<Date.now()){a={count:0,until:Date.now()+60_000};attempts.set(ip,a);}if(a.count>=8){res.status(429).json({error:'Too many attempts; retry in one minute'});return;}a.count++;if(!matches(str(req.body?.password,4096),password)){res.status(401).json({error:'Incorrect workspace password'});return;}attempts.delete(ip);const previous=lookup(req.headers.cookie);if(previous)expire(cookieId(req.headers.cookie),previous);const id=randomBytes(32).toString('base64url');sessions.set(id,{expires:Date.now()+ttl,revision:0,sockets:new Set()});res.cookie('matrix_session',id,{httpOnly:true,sameSite:'strict',secure:secureCookie,path:'/',maxAge:ttl});res.json({ok:true});});
+app.use('/api',auth);
+app.post('/api/logout',(req,res)=>{expire(cookieId(req.headers.cookie),res.locals.session);res.clearCookie('matrix_session',{path:'/',sameSite:'strict',httpOnly:true,secure:secureCookie});res.json({ok:true});});
+app.get('/api/status',(_req,res)=>{const r=(res.locals.session as Session).remote;res.json(r?{connected:true,host:r.host,username:r.username,port:r.port,fingerprint:r.fingerprint}:{connected:false});});
+app.post('/api/disconnect',(_req,res)=>{disconnect(res.locals.session);res.json({ok:true});});
+app.post('/api/connect',wrap(async(req,res)=>{
+ const b=req.body||{}, hostname=str(b.host,253).trim(), username=str(b.username,256).trim(), sshPort=Number(b.port||22), approved=str(b.fingerprint,128);
+ if(!hostname||!username||!Number.isInteger(sshPort)||sshPort<1||sshPort>65535||!['password','key'].includes(b.auth)) {res.status(400).json({error:'Enter a valid host, port, username and authentication method'});return;}
+ const secret=b.auth==='key'?str(b.privateKey,200_000):str(b.password,4096);if(!secret){res.status(400).json({error:'SSH credentials required'});return;}
+ const s:Session=res.locals.session;disconnect(s);const revision=s.revision;const client=new Client();s.pending=client;let fingerprint='',rejected=false;
+ try{
+ const sf=await new Promise<SFTPWrapper>((resolve,reject)=>{
+ client.on('error',reject);client.once('close',()=>reject(new Error('SSH connection closed')));
+ client.once('ready',()=>client.sftp((err,sftp)=>err?reject(err):resolve(sftp)));
+ client.connect({host:hostname,port:sshPort,username,...(b.auth==='key'?{privateKey:secret,passphrase:str(b.passphrase,4096)||undefined}:{password:secret}),readyTimeout:20000,keepaliveInterval:15000,keepaliveCountMax:3,hostVerifier:(key:Buffer)=>{fingerprint='SHA256:'+createHash('sha256').update(key).digest('base64').replace(/=+$/,'');rejected=!approved||!matches(approved,fingerprint);return !rejected;}});
+ });
+ if(s.revision!==revision){client.end();res.status(409).json({error:'Connection superseded'});return;}
+ s.pending=undefined;s.remote={client,sftp:sf,host:hostname,username,port:sshPort,fingerprint};
+ const clear=()=>{if(s.remote?.client===client)disconnect(s);};client.on('close',clear);client.on('error',clear);
+ const home=await sftpCall<string>(cb=>sf.realpath('.',cb));
+ res.json({connected:true,host:hostname,username,port:sshPort,fingerprint,home});
+ }catch(e){client.end();if(s.pending===client)s.pending=undefined;if(s.remote?.client===client)disconnect(s);if(rejected){res.status(409).json({error:approved?'SSH host key changed. Verify it independently.':'Verify SSH server host key before connecting',fingerprint,changed:!!approved});return;}throw e;}
+}));
+app.get('/api/files',wrap(async(req,res)=>{const r=remote(res);const requested=req.query.path===undefined?await sftpCall<string>(cb=>r.sftp.realpath('.',cb)):remotePath(req.query.path);const actual=await sftpCall<string>(cb=>r.sftp.realpath(requested,cb));const entries=await sftpCall<any[]>(cb=>r.sftp.readdir(actual,cb));res.json({path:actual,files:entries.filter(f=>f.filename!=='.'&&f.filename!=='..').map(f=>({name:f.filename,type:f.attrs.isDirectory()?'directory':f.attrs.isSymbolicLink()?'link':f.attrs.isFile()?'file':'other',size:f.attrs.size,mtime:f.attrs.mtime,mode:f.attrs.mode}))});}));
+app.get('/api/download',wrap(async(req,res)=>{const r=remote(res),p=remotePath(req.query.path);const info=await sftpCall<any>(cb=>r.sftp.stat(p,cb));if(!info.isFile()){res.status(400).json({error:'Not a regular file'});return;}res.attachment(path.posix.basename(p));res.setHeader('Content-Type','application/octet-stream');res.setHeader('Content-Length',String(info.size));await pipeline(r.sftp.createReadStream(p),res);}));
+app.get('/api/preview',wrap(async(req,res)=>{const r=remote(res),p=remotePath(req.query.path);const info=await sftpCall<any>(cb=>r.sftp.stat(p,cb));if(!info.isFile()||info.size>1024*1024){res.status(400).json({error:'Preview supports regular text files up to 1 MB'});return;}const chunks:Buffer[]=[];let size=0;for await(const chunk of r.sftp.createReadStream(p)){size+=chunk.length;if(size>1024*1024)throw Object.assign(new Error('File grew beyond preview limit'),{status:400});chunks.push(Buffer.from(chunk));}const data=Buffer.concat(chunks);if(data.includes(0)){res.status(400).json({error:'Binary file cannot be edited as text'});return;}res.json({text:new TextDecoder('utf-8',{fatal:true}).decode(data)});}));
+app.put('/api/upload',wrap(async(req,res)=>{const r=remote(res),p=remotePath(req.query.path);if(req.is('application/json')){res.status(415).json({error:'Use application/octet-stream for file uploads'});return;}const tmp=path.posix.join(path.posix.dirname(p),'.matrix-upload-'+randomBytes(12).toString('hex'));try{await pipeline(req,r.sftp.createWriteStream(tmp,{flags:'wx',mode:0o600}));if(req.query.overwrite==='1'){try{const old=await sftpCall<any>(cb=>r.sftp.lstat(p,cb));if(!old.isFile())throw new Error('Only regular files may be overwritten');await sftpCall<void>(cb=>r.sftp.chmod(tmp,old.mode&0o777,cb));}catch(e:any){if(e?.code!==2)throw e;}await sftpCall<void>(cb=>r.sftp.ext_openssh_rename(tmp,p,cb));}else{await sftpCall<void>(cb=>r.sftp.rename(tmp,p,cb));}res.json({ok:true});}catch(e){r.sftp.unlink(tmp,()=>{});throw e;}}));
+app.post('/api/mkdir',wrap(async(req,res)=>{await sftpCall<void>(cb=>remote(res).sftp.mkdir(remotePath(req.body?.path),cb));res.json({ok:true});}));
+app.post('/api/rename',wrap(async(req,res)=>{const r=remote(res);await sftpCall<void>(cb=>r.sftp.rename(remotePath(req.body?.from),remotePath(req.body?.to),cb));res.json({ok:true});}));
+app.post('/api/delete',wrap(async(req,res)=>{const r=remote(res),p=remotePath(req.body?.path);const info=await sftpCall<any>(cb=>r.sftp.lstat(p,cb));if(info.isDirectory())await sftpCall<void>(cb=>r.sftp.rmdir(p,cb));else await sftpCall<void>(cb=>r.sftp.unlink(p,cb));res.json({ok:true});}));
+app.get('/api/archive',wrap(async(req,res)=>{const r=remote(res),p=path.posix.normalize(remotePath(req.query.path));if(p==='/')throw Object.assign(new Error('Choose a directory other than filesystem root'),{status:400});const info=await sftpCall<any>(cb=>r.sftp.stat(p,cb));if(!info.isDirectory())throw Object.assign(new Error('Choose a directory'),{status:400});const base=path.posix.basename(p);const command='tar -czf - -C '+shellQuote(path.posix.dirname(p))+' -- '+shellQuote(base);const stream=await sftpCall<ClientChannel>(cb=>r.client.exec(command,cb));res.attachment(base+'.tar.gz');res.setHeader('Content-Type','application/gzip');stream.stderr.on('data',()=>{});res.once('close',()=>{if(!res.writableFinished)stream.close();});stream.on('error',()=>res.destroy());stream.on('close',(code:number)=>{if(code!==0&&!res.writableEnded)res.destroy();else if(!res.writableEnded)res.end();});stream.pipe(res,{end:false});}));
+app.use('/api',(_req,res)=>res.status(404).json({error:'Unknown API endpoint'}));
+app.use(express.static(path.resolve('dist'),{index:'index.html'}));
+app.get('*',(_req,res)=>res.sendFile(path.resolve('dist/index.html')));
+app.use((err:any,_req:Request,res:Response,_next:NextFunction)=>{if(res.headersSent){res.destroy();return;}res.status(Number.isInteger(err?.status)&&err.status>=400&&err.status<=599?err.status:400).json({error:err instanceof Error?err.message:'Operation failed'});});
+
+const wss=new WebSocketServer({noServer:true,maxPayload:64*1024,perMessageDeflate:false});
+server.on('upgrade',(req,socket,head)=>{const s=lookup(req.headers.cookie);if(req.url!=='/api/terminal'||!s?.remote||!validOrigin(req.headers.origin,req.headers.host)){socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');socket.destroy();return;}wss.handleUpgrade(req,socket,head,ws=>{const r=s.remote!;s.sockets.add(ws);let channel:ClientChannel|undefined;let closed=false;let cols=80,rows=24;const send=(msg:string|Buffer)=>{if(ws.readyState===WebSocket.OPEN){if(ws.bufferedAmount>4*1024*1024){ws.close(1013,'Terminal consumer too slow');return;}ws.send(msg);}};const cleanup=()=>{if(closed)return;closed=true;s.sockets.delete(ws);channel?.close();};ws.on('close',cleanup);ws.on('error',cleanup);ws.on('message',data=>{try{const m=JSON.parse(data.toString());if(m.type==='input'&&typeof m.data==='string'&&m.data.length<=32768)channel?.write(m.data);if(m.type==='resize'){cols=Math.max(2,Math.min(500,Math.floor(Number(m.cols)||80)));rows=Math.max(2,Math.min(300,Math.floor(Number(m.rows)||24)));channel?.setWindow(rows,cols,0,0);}}catch{ws.close(1003,'Invalid message');}});r.client.shell({term:'xterm-256color',cols,rows},(err,stream)=>{if(err){send('\r\n'+err.message+'\r\n');ws.close();return;}if(closed){stream.close();return;}channel=stream;stream.setWindow(rows,cols,0,0);stream.on('data',(b:Buffer)=>send(b));stream.stderr.on('data',(b:Buffer)=>send(b));stream.on('close',()=>ws.close(1000,'Shell closed'));stream.on('error',()=>ws.close(1011,'Shell error'));});});});
+setInterval(()=>{for(const [id,s] of sessions)if(s.expires<Date.now())expire(id,s);for(const [ip,a] of attempts)if(a.until<Date.now())attempts.delete(ip);},30000).unref();
+server.listen(port,host,()=>{console.log('MATRIX SSH listening on http://'+host+':'+port);if(!process.env.MATRIX_PASSWORD)console.log('Workspace unlock password (this process only): '+password);});

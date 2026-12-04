@@ -1,0 +1,1 @@
+module.exports={content:['./index.html','./src/**/*.{ts,tsx}'],theme:{extend:{colors:{matrix:'#ff0000',online:'#00e676'},keyframes:{heartbeat:{'0%':{boxShadow:'0 0 0 0 #00e67699'},'75%,100%':{boxShadow:'0 0 0 8px #00e67600'}}},animation:{heartbeat:'heartbeat 1.8s infinite'}}},plugins:[]};
