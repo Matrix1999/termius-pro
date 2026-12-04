@@ -10,7 +10,8 @@
     "build": "vite build && tsc -p tsconfig.json --noEmit",
     "start": "tsx server/index.ts",
     "dev": "vite --host 127.0.0.1",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test:workspace": "node --test tests/workspace.test.mjs"
   },
   "dependencies": {
     "@xterm/xterm": "^5.5.0",

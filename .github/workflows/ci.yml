@@ -10,3 +10,4 @@ jobs:
           node-version: '22'
       - run: npm install --include=dev
       - run: npm run build
+      - run: npm run test:workspace
