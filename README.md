@@ -20,7 +20,7 @@ Open http://127.0.0.1:3001 on the device. Unlock, choose Servers > Add, enter th
 - Live SSH shell, PTY, resize, ANSI output and mobile Ctrl/Tab/arrow shortcuts.
 - SFTP graphical listing, navigation, search, browser downloads, multi-file uploads with progress/cancel, rename, mkdir and delete (empty directories only).
 - Text editor for UTF-8 files up to 1 MiB; overwrites use OpenSSH atomic rename support.
-- Folder download as tar.gz, streamed from the remote server; requires remote tar with gzip support. Individual downloads need only SFTP.
+- Folder download as ZIP, streamed from SFTP through the local Node.js ZIP engine; no remote archive command required. Symlinks and special files are skipped; maximum 100,000 entries and 128 directory levels. Individual downloads need only SFTP.
 - Local saved server profiles and verified host fingerprints; SSH passwords, passphrases and private keys are never persisted. Re-enter credentials on each connection.
 - Pure black, red and white UI with green animated online status and real connection state polling.
 - One active remote connection per authenticated workspace session. Switching servers closes the previous connection. Terminal stays mounted when switching tabs.
@@ -29,7 +29,11 @@ Open http://127.0.0.1:3001 on the device. Unlock, choose Servers > Add, enter th
 
 Run only on loopback by default. Do not publish this administration interface directly to the public internet. If using a private HTTPS reverse proxy, set MATRIX_ORIGIN to the exact browser origin and MATRIX_SECURE_COOKIE=1; configure the proxy to forward WebSockets and enforce its own access controls. Workspace auth uses a random session cookie, same-origin mutation checks, login rate limiting and a twelve-hour expiry. SSH host keys must be explicitly verified. Never commit passwords or private keys. Use a non-root remote account where possible. Server credentials are held in process memory as needed for the active connection. Browser profile metadata is not encrypted and contains no SSH secrets.
 
-Initial implementation: test on your actual Homedroid runtime and SSH server before relying on it. No automated reconnect with stored secrets, recursive remote deletion, split terminals or persistent background transfers. Folder archives are tar.gz, not ZIP. Browser download progress is managed by the browser; upload progress is displayed in the app. Downloaded files go to your browser's configured download location.
+Initial implementation: test on your actual Homedroid runtime and SSH server before relying on it. No automated reconnect with stored secrets, recursive remote deletion, split terminals or persistent background transfers. Folder archives are ZIP. Browser download progress is managed by the browser; upload progress is displayed in the app. Downloaded files go to your browser's configured download location.
+
+## Version 1.1
+
+Remote OS detection uses uname and /etc/os-release with an unknown fallback. Terminal full-screen mode, font size, output search, copy/paste, clear view, extra keys, file sorting, hidden-file toggle and permission editing.
 
 ## Local development
 

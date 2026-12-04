@@ -41,3 +41,5 @@
 .mobile-footer{@apply lg:hidden text-center text-matrix text-[9px] tracking-[.25em] py-5;}
 }
 @media(prefers-reduced-motion:reduce){*,*::before,*::after{animation-duration:.01ms!important;transition-duration:.01ms!important;}}
+
+.terminal-tools{display:flex;flex-wrap:wrap;gap:6px;padding:8px;border-bottom:1px solid #ff0000}.terminal-tools button{border:1px solid #ffffff55;border-radius:5px;padding:7px 9px;font-size:12px}.shell-expanded{position:fixed;inset:0;z-index:60;background:#000;display:flex;flex-direction:column;border:0;border-radius:0}.shell-expanded .terminal-host{flex:1;min-height:0;height:auto}.shell-expanded .terminal-keys{flex-shrink:0}
